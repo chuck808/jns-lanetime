@@ -5,6 +5,7 @@
 #include "button.hpp"
 #include "efforts.hpp"
 #include "remotes.hpp"
+#include "phone.hpp"
 #include <cstring>
 using namespace jns;
 constexpr uint64_t t=4000000;
@@ -370,7 +371,9 @@ void remoteControl() {
   o=r.handle(b,remotePacket(88),press(Code::TakeControl,5),v,19000+Remotes::kSilentUs-1); assert(o.reason==Reason::NotInControl);
   o=r.handle(b,remotePacket(88),press(Code::TakeControl,6),v,19000+Remotes::kSilentUs); assert(o.reply==Reply::Accepted && r.holder()==2);
   // ST-1's own CANCEL releases control; forgetting clears everything.
-  r.release(); assert(!r.holder());
+  // Other controllers (the phone) may not ARM while the holder is still heard.
+  assert(r.controlled(19000+Remotes::kSilentUs) && !r.controlled(19000+2*Remotes::kSilentUs));
+  r.release(); assert(!r.holder() && !r.controlled(19000+Remotes::kSilentUs));
   uint8_t saved[24]; const uint8_t used=r.save(saved); assert(used==3);
   Remotes back; back.restore(saved,used); assert(back.slotOf(a)==1 && back.slotOf(b)==2 && !back.holder());
   back.forget(); assert(!back.count() && !back.slotOf(a));
@@ -389,7 +392,24 @@ void remoteControl() {
   w.kind=Kind::Command; w.role=Role::Finish; encode(w,bytes); assert(!decode(bytes,sizeof(bytes),q));
   w.role=Role::Controller; encode(w,bytes); assert(decode(bytes,sizeof(bytes),q));
 }
+void phoneCommands() {
+  PhoneState s; s.boot=12; s.canArm=true;
+  PhoneRequest r; r.action=PhoneAction::Arm; r.boot=12; r.metres=10; r.received=t;
+  assert(r.applies(s,t)); assert(!r.applies(s,t+1500001));
+  s.attempt++; assert(!r.applies(s,t)); // A replay cannot arm the next attempt.
+  r.attempt++; s.canArm=false; s.canCancel=true;
+  assert(!r.applies(s,t)); r.action=PhoneAction::Cancel; assert(r.applies(s,t));
+  s.canCancel=false; assert(!r.applies(s,t)); s.canCancel=true;
+  s.boot++; assert(!r.applies(s,t)); s.boot--;
+  s.metres=20; assert(!r.applies(s,t)); s.metres=10;
+  s.lanes=2; assert(!r.applies(s,t)); s.lanes=1;
+  s.flying=false; assert(!r.applies(s,t));
+  Controller c(42,99); assert(!strcmp(c.finishStatus(t),"No status"));
+  auto p=status(); c.observe(finishMac,p,t);
+  assert(!strcmp(c.finishStatus(t),"Ready")); assert(!strcmp(c.finishStatus(t+kPeerUs+1),"No status"));
+}
 int main() {
+  phoneCommands();
   retirementProtocol();
   protocol(); flying(); standing(); faults(); multilane(); optics();
   revealProtocol(); manualReveal(); revealBoundaries(); revealFaults(); holdGesture();
