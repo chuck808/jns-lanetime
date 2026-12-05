@@ -18,6 +18,7 @@
 #include "remotes.hpp"
 #include <lanetime/cue_player.hpp>
 #include <freertos/semphr.h>
+#include <qrcode.h>
 #ifndef JNS_BENCH
 #define JNS_BENCH 0
 #endif
@@ -213,9 +214,50 @@ const char* stateName(State state) {
   }
   return "?";
 }
+// QR codes for the eInk: the IDF encoder hands the finished code to a callback.
+int16_t qrLeft=0, qrTop=0, qrBox=0;
+void drawQr(esp_qrcode_handle_t code) {
+  const int n=esp_qrcode_get_size(code);
+  const int scale=qrBox/(n+4);  // Keep a 2-module quiet zone.
+  if (scale<1) return;
+  const int x0=qrLeft+(qrBox-n*scale)/2, y0=qrTop+(qrBox-n*scale)/2;
+  display.fillRect(qrLeft,qrTop,qrBox,qrBox,EPD_WHITE);
+  for (int y=0;y<n;++y) for (int x=0;x<n;++x)
+    if (esp_qrcode_get_module(code,x,y)) display.fillRect(x0+x*scale,y0+y*scale,scale,scale,EPD_BLACK);
+}
+bool showQr(const char* text,int16_t left,int16_t top,int16_t box) {
+  qrLeft=left; qrTop=top; qrBox=box;
+  esp_qrcode_config_t cfg=ESP_QRCODE_CONFIG_DEFAULT();
+  cfg.display_func=drawQr; cfg.max_qrcode_version=4; cfg.qrcode_ecc_level=ESP_QRCODE_ECC_LOW;
+  return esp_qrcode_generate(&cfg,text)==ESP_OK;
+}
+uint8_t phoneClients=0;
+// Idle with no phone joined: one QR code joins the hotspot, and the phone then opens the
+// control page by itself (captive portal). The usual idle facts stay on the left.
+bool joinScreen() {
+  if (JNS_BENCH || !phoneOnline || phoneClients || controller->state!=State::Idle || remotes.pairing(nowUs())) return false;
+  char qr[80];
+  if (!wifiQrText(phoneName,phonePassword,qr,sizeof(qr))) return false;
+  display.setTextSize(2); display.setCursor(0,0); display.print("LaneTime ST-1");
+  display.setTextSize(1);
+  display.setCursor(0,22); display.print("Phone: scan the code");
+  display.setCursor(0,32); display.print("with the camera, tap Join.");
+  display.setCursor(0,42); display.print("Controls open by themselves.");
+  display.setCursor(0,56); display.printf("Wi-Fi %s",phoneName);
+  display.setCursor(0,66); display.printf("Key   %s",phonePassword);
+  display.setCursor(0,76); display.print("Page  http://192.168.4.1");
+  display.setCursor(0,92); display.printf("%s %u lane%s %u m  Beam %s",controller->mode==Mode::Flying?"FLYING":"STANDING",
+    controller->lanes,controller->lanes>1?"s":"",distance,beam.clear(nowUs())?"OK":"BROKEN");
+  char why[32]; snprintf(why,sizeof(why),"%s",controller->reason); display.setCursor(0,102); display.print(why);
+  display.setCursor(0,116); display.printf("Upload queue %u",efforts.pending());
+  return showQr(qr,296-118,10,118);
+}
 void paint() {
   // The blocking eInk driver must never run during an active attempt.
   if (controller->active()) return;
+  display.clearBuffer(); display.setTextColor(EPD_BLACK); display.setTextWrap(false);
+  if (joinScreen()) { display.display(); dirty=false; lastPaint=nowUs(); return; }
+  display.clearBuffer();
   display.clearBuffer(); display.setTextColor(EPD_BLACK); display.setTextWrap(false);
   display.setTextSize(2); display.setCursor(0,0);
   display.println(JNS_BENCH ? "JNS ST-1  BENCH" : "JNS LaneTime ST-1");
@@ -248,8 +290,9 @@ void paint() {
   }
   if (!JNS_BENCH && (controller->state!=State::Complete || controller->lanes<4)) {
     display.setCursor(0,96);
-    if (phoneOnline) display.printf("%s  Key: %s",phoneName,phonePassword);
-    else display.print("Phone dashboard unavailable");
+    if (!phoneOnline) display.print("Phone dashboard unavailable");
+    else if (phoneClients) display.printf("Phone connected  %s",phoneName);
+    else display.printf("%s  Key: %s",phoneName,phonePassword);
     display.setCursor(0,104); display.print("Phone: http://192.168.4.1");
   }
   display.setCursor(0,112); display.print("MODE/hold:dist LANES CANCEL/hold:upload GO");
@@ -412,8 +455,8 @@ void setup() {
   }
   if (!JNS_BENCH && !fatalHardware) {
     snprintf(phoneName,sizeof(phoneName),"LaneTime-%06lX",(unsigned long)((ESP.getEfuseMac()>>24)&0xffffff));
-    if (!preferences.getString("phoneKey",phonePassword,sizeof(phonePassword))) {
-      snprintf(phonePassword,sizeof(phonePassword),"%08lX%04X",(unsigned long)esp_random(),unsigned(esp_random()&0xffff));
+    if (!preferences.getString("phoneKey",phonePassword,sizeof(phonePassword)) || !phoneKeyValid(phonePassword)) {
+      makePhoneKey(phonePassword,[]{ return esp_random(); });
       preferences.putString("phoneKey",phonePassword);
     }
     phoneOnline=phone::start(phoneName,phonePassword);
@@ -613,6 +656,17 @@ void loop() {
       pixels.setPixelColor(i,color);
     }
     pixels.show(); lastPixels=now;
+  }
+  if (phoneOnline) {
+    phone::service();
+    static uint64_t lastClients=0;
+    if (now-lastClients>=500000) {
+      lastClients=now;
+      const uint8_t c=phone::clients();
+      // Swap between the join screen and the normal one as soon as allowed.
+      if ((c==0)!=(phoneClients==0)) { dirty=true; lastPaint=0; }
+      phoneClients=c;
+    }
   }
   // Publish before a slow eInk refresh. The HTTP task only reads this snapshot.
   static uint64_t lastPhoneStatus=0;

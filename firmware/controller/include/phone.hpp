@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 #include "controller.hpp"
 
 namespace jns {
@@ -16,6 +17,29 @@ struct PhoneState {
   const char* finish="No status";  // Static status label.
   char reason[80]={};
 };
+
+// Hotspot key: 8 characters (WPA2's minimum) from an alphabet without look-alikes
+// (no 0/o, 1/l/i), so it can still be typed when the QR code cannot be scanned.
+constexpr char kKeyAlphabet[]="abcdefghjkmnpqrstuvwxyz23456789";
+constexpr uint8_t kKeyLength=8;
+inline bool phoneKeyValid(const char* key) {
+  if (strlen(key)!=kKeyLength) return false;
+  for (const char* c=key;*c;++c) if (!strchr(kKeyAlphabet,*c)) return false;
+  return true;
+}
+template <typename Random> void makePhoneKey(char (&out)[16],Random random) {
+  for (uint8_t i=0;i<kKeyLength;++i) out[i]=kKeyAlphabet[random()%(sizeof(kKeyAlphabet)-1)];
+  out[kKeyLength]=0;
+}
+// The text of a "join this Wi-Fi" QR code, which phone cameras offer to join directly.
+// Name and key come from phoneKeyValid()'s alphabet and "LaneTime-XXXXXX", so they need
+// no escaping; anything else is refused rather than escaped.
+inline bool wifiQrText(const char* name,const char* key,char* out,size_t size) {
+  for (const char* c=name;*c;++c) if (strchr("\\;,:\"",*c)) return false;
+  if (!phoneKeyValid(key)) return false;
+  const int n=snprintf(out,size,"WIFI:T:WPA;S:%s;P:%s;;",name,key);
+  return n>0 && size_t(n)<size;
+}
 
 // A command refers to the particular setup/attempt visible on the phone. A
 // delayed ARM cannot become a second run; a CANCEL cannot retire its successor.

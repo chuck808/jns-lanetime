@@ -170,11 +170,16 @@ On the bench, check screen variant/buttons, carrier waveform/current, receiver p
 
 ## Phone controller for the one-lane test
 
-Flash the live `magtag` image (or `magtag_legacy` for the older panel). The idle
-eInk screen shows the LaneTime network name and device-generated Wi-Fi key.
-Join it, stay connected if the phone reports no internet, then open
-**http://192.168.4.1** in the browser. The key is retained across reboots.
-The bench image keeps its existing isolated operation.
+Flash the live `magtag` image (or `magtag_legacy` for the older panel). While ST-1
+is idle and no phone is joined, the eInk shows a QR code: scan it with the phone's
+camera and tap **Join**. ST-1 answers like a hotel Wi-Fi sign-in page, so the phone
+then opens the controls by itself (on an iPhone they open in the sign-in sheet; if
+you close it, choose to stay connected without internet and open
+**http://192.168.4.1** in Safari). The screen also shows the network name and an
+8-character key without look-alike characters, for typing if a camera cannot scan.
+The key is kept across reboots; older 12-character keys are replaced. Once a phone
+has joined, the normal screen returns. The bench image keeps its existing isolated
+operation.
 
 Select Flying, one lane and 10 m using ST-1's physical controls. The phone shows
 the actual saved setup. Tap **Arm lane**, wait for **Armed**, break the start

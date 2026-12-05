@@ -392,6 +392,19 @@ void remoteControl() {
   w.kind=Kind::Command; w.role=Role::Finish; encode(w,bytes); assert(!decode(bytes,sizeof(bytes),q));
   w.role=Role::Controller; encode(w,bytes); assert(decode(bytes,sizeof(bytes),q));
 }
+void phoneJoin() {
+  uint32_t n=0; char key[16];
+  makePhoneKey(key,[&]{ return n+=7; });
+  assert(strlen(key)==8 && phoneKeyValid(key));
+  assert(!phoneKeyValid("ABCDEF01") && !phoneKeyValid("abcdefg") && !phoneKeyValid("abcdefgh2"));
+  assert(!phoneKeyValid("abcd0fgh") && !phoneKeyValid("abcdlfgh"));  // Look-alikes excluded.
+  char qr[80];
+  assert(wifiQrText("LaneTime-0A1B2C","abcd2345",qr,sizeof(qr)));
+  assert(!strcmp(qr,"WIFI:T:WPA;S:LaneTime-0A1B2C;P:abcd2345;;"));
+  assert(!wifiQrText("Lane;Time","abcd2345",qr,sizeof(qr)));
+  assert(!wifiQrText("LaneTime-0A1B2C","short",qr,sizeof(qr)));
+  assert(!wifiQrText("LaneTime-0A1B2C","abcd2345",qr,20));
+}
 void phoneCommands() {
   PhoneState s; s.boot=12; s.canArm=true;
   PhoneRequest r; r.action=PhoneAction::Arm; r.boot=12; r.metres=10; r.received=t;
@@ -409,7 +422,7 @@ void phoneCommands() {
   assert(!strcmp(c.finishStatus(t),"Ready")); assert(!strcmp(c.finishStatus(t+kPeerUs+1),"No status"));
 }
 int main() {
-  phoneCommands();
+  phoneCommands(); phoneJoin();
   retirementProtocol();
   protocol(); flying(); standing(); faults(); multilane(); optics();
   revealProtocol(); manualReveal(); revealBoundaries(); revealFaults(); holdGesture();

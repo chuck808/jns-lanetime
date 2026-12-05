@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_http_server.h>
+#include <DNSServer.h>
 #include "phone_web.hpp"
 #include "phone_page.hpp"
 
@@ -10,6 +11,10 @@ static httpd_handle_t server=nullptr;
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static PhoneState current;
 static PhoneRequest pending;
+// Every name resolves to ST-1, and every unknown address redirects to the control page.
+// Phones then see a "sign in to network" portal and open the page by themselves.
+static DNSServer dns;
+static bool dnsRunning=false;
 
 void publish(const PhoneState& state) {
   portENTER_CRITICAL(&lock); current=state; portEXIT_CRITICAL(&lock);
@@ -61,7 +66,16 @@ static esp_err_t command(httpd_req_t* req) {
   httpd_resp_set_status(req,ok?"202 Accepted":"409 Conflict");
   return httpd_resp_sendstr(req,ok?"Queued":"Refresh state");
 }
+static esp_err_t portal(httpd_req_t* req,httpd_err_code_t) {
+  httpd_resp_set_status(req,"302 Found");
+  httpd_resp_set_hdr(req,"Location","http://192.168.4.1/");
+  httpd_resp_set_hdr(req,"Cache-Control","no-store");
+  return httpd_resp_send(req,nullptr,0);
+}
+void service() { if (dnsRunning) dns.processNextRequest(); }
+uint8_t clients() { return WiFi.softAPgetStationNum(); }
 void stop() {
+  if (dnsRunning) { dns.stop(); dnsRunning=false; }
   if (server) { httpd_stop(server); server=nullptr; }
   take();
   WiFi.softAPdisconnect(true);
@@ -76,6 +90,9 @@ bool start(const char* name,const char* password) {
   const httpd_uri_t routes[]={{"/",HTTP_GET,page,nullptr},{"/status",HTTP_GET,status,nullptr},
     {"/arm",HTTP_POST,command,nullptr},{"/cancel",HTTP_POST,command,nullptr}};
   for (const auto& route:routes) if (httpd_register_uri_handler(server,&route)!=ESP_OK) {stop();return false;}
+  if (httpd_register_err_handler(server,HTTPD_404_NOT_FOUND,portal)!=ESP_OK) {stop();return false;}
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dnsRunning=dns.start(53,"*",WiFi.softAPIP());
   return true;
 }
 }
