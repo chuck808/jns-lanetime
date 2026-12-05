@@ -12,11 +12,13 @@
 #include "controller.hpp"
 #include "beam.hpp"
 #include "button.hpp"
+#include "phone_web.hpp"
 #include "efforts.hpp"
 #include "upload.hpp"
 #include "remotes.hpp"
 #include <lanetime/cue_player.hpp>
 #include <freertos/semphr.h>
+#include <qrcode.h>
 #ifndef JNS_BENCH
 #define JNS_BENCH 0
 #endif
@@ -47,6 +49,8 @@ uint32_t bootId=0;
 constexpr uint16_t kDistances[]={10,20,30,50};
 uint16_t distance=kDistances[0];
 EffortQueue efforts;
+char phoneName[24]={},phonePassword[16]={};
+bool phoneOnline=false;
 char notice[64]="";
 Remotes remotes;
 bool pairingShown=false;
@@ -210,9 +214,50 @@ const char* stateName(State state) {
   }
   return "?";
 }
+// QR codes for the eInk: the IDF encoder hands the finished code to a callback.
+int16_t qrLeft=0, qrTop=0, qrBox=0;
+void drawQr(esp_qrcode_handle_t code) {
+  const int n=esp_qrcode_get_size(code);
+  const int scale=qrBox/(n+4);  // Keep a 2-module quiet zone.
+  if (scale<1) return;
+  const int x0=qrLeft+(qrBox-n*scale)/2, y0=qrTop+(qrBox-n*scale)/2;
+  display.fillRect(qrLeft,qrTop,qrBox,qrBox,EPD_WHITE);
+  for (int y=0;y<n;++y) for (int x=0;x<n;++x)
+    if (esp_qrcode_get_module(code,x,y)) display.fillRect(x0+x*scale,y0+y*scale,scale,scale,EPD_BLACK);
+}
+bool showQr(const char* text,int16_t left,int16_t top,int16_t box) {
+  qrLeft=left; qrTop=top; qrBox=box;
+  esp_qrcode_config_t cfg=ESP_QRCODE_CONFIG_DEFAULT();
+  cfg.display_func=drawQr; cfg.max_qrcode_version=4; cfg.qrcode_ecc_level=ESP_QRCODE_ECC_LOW;
+  return esp_qrcode_generate(&cfg,text)==ESP_OK;
+}
+uint8_t phoneClients=0;
+// Idle with no phone joined: one QR code joins the hotspot, and the phone then opens the
+// control page by itself (captive portal). The usual idle facts stay on the left.
+bool joinScreen() {
+  if (JNS_BENCH || !phoneOnline || phoneClients || controller->state!=State::Idle || remotes.pairing(nowUs())) return false;
+  char qr[80];
+  if (!wifiQrText(phoneName,phonePassword,qr,sizeof(qr))) return false;
+  display.setTextSize(2); display.setCursor(0,0); display.print("LaneTime ST-1");
+  display.setTextSize(1);
+  display.setCursor(0,22); display.print("Phone: scan the code");
+  display.setCursor(0,32); display.print("with the camera, tap Join.");
+  display.setCursor(0,42); display.print("Controls open by themselves.");
+  display.setCursor(0,56); display.printf("Wi-Fi %s",phoneName);
+  display.setCursor(0,66); display.printf("Key   %s",phonePassword);
+  display.setCursor(0,76); display.print("Page  http://192.168.4.1");
+  display.setCursor(0,92); display.printf("%s %u lane%s %u m  Beam %s",controller->mode==Mode::Flying?"FLYING":"STANDING",
+    controller->lanes,controller->lanes>1?"s":"",distance,beam.clear(nowUs())?"OK":"BROKEN");
+  char why[32]; snprintf(why,sizeof(why),"%s",controller->reason); display.setCursor(0,102); display.print(why);
+  display.setCursor(0,116); display.printf("Upload queue %u",efforts.pending());
+  return showQr(qr,296-118,10,118);
+}
 void paint() {
   // The blocking eInk driver must never run during an active attempt.
   if (controller->active()) return;
+  display.clearBuffer(); display.setTextColor(EPD_BLACK); display.setTextWrap(false);
+  if (joinScreen()) { display.display(); dirty=false; lastPaint=nowUs(); return; }
+  display.clearBuffer();
   display.clearBuffer(); display.setTextColor(EPD_BLACK); display.setTextWrap(false);
   display.setTextSize(2); display.setCursor(0,0);
   display.println(JNS_BENCH ? "JNS ST-1  BENCH" : "JNS LaneTime ST-1");
@@ -242,6 +287,13 @@ void paint() {
   } else {
     display.setCursor(0,68); display.print("LIVE LEDs: green=armed blue=run red=invalid");
     display.setCursor(0,78); display.print("Prototype - timing accuracy unverified");
+  }
+  if (!JNS_BENCH && (controller->state!=State::Complete || controller->lanes<4)) {
+    display.setCursor(0,96);
+    if (!phoneOnline) display.print("Phone dashboard unavailable");
+    else if (phoneClients) display.printf("Phone connected  %s",phoneName);
+    else display.printf("%s  Key: %s",phoneName,phonePassword);
+    display.setCursor(0,104); display.print("Phone: http://192.168.4.1");
   }
   display.setCursor(0,112); display.print("MODE/hold:dist LANES CANCEL/hold:upload GO");
   display.display(); dirty=false; lastPaint=nowUs();
@@ -340,8 +392,9 @@ void uploadSession() {
   snprintf(notice,sizeof(notice),"Uploading %u - timing radio paused",efforts.pending());
   controller->reason=notice; paint();
   if (!JNS_BENCH) { esp_now_deinit(); radioReady=false; }
+  if (phoneOnline) { phone::stop(); phoneOnline=false; }
   const UploadSummary s=uploadPending(efforts);
-  if (!JNS_BENCH) startRadio();
+  if (!JNS_BENCH) { phoneOnline=phone::start(phoneName,phonePassword); startRadio(); }
   lastHeartbeat=0;
   if (!s.configured || !s.connected) snprintf(notice,sizeof(notice),"Upload failed: %s",s.stopCode);
   else if (s.stopCode[0]) snprintf(notice,sizeof(notice),"Saved %u, refused %u, %u left: %s",s.saved,s.rejected,s.left,s.stopCode);
@@ -400,7 +453,15 @@ void setup() {
     uint8_t macs[6*Remotes::kSlots]={};
     if (preferences.getBytes("rmac",macs,sizeof(macs))==sizeof(macs)) remotes.restore(macs,preferences.getUChar("rused",0));
   }
-  if (!JNS_BENCH && !fatalHardware) startRadio();
+  if (!JNS_BENCH && !fatalHardware) {
+    snprintf(phoneName,sizeof(phoneName),"LaneTime-%06lX",(unsigned long)((ESP.getEfuseMac()>>24)&0xffffff));
+    if (!preferences.getString("phoneKey",phonePassword,sizeof(phonePassword)) || !phoneKeyValid(phonePassword)) {
+      makePhoneKey(phonePassword,[]{ return esp_random(); });
+      preferences.putString("phoneKey",phonePassword);
+    }
+    phoneOnline=phone::start(phoneName,phonePassword);
+    startRadio();
+  }
   const double irHz=ledcSetup(irChannel,38000,8);
   ledcAttachPin(txPin,irChannel); ledcWrite(irChannel,0);
   const double soundHz=ledcSetup(soundChannel,2000,8);
@@ -415,6 +476,27 @@ void setup() {
   if (edgeQueue) attachInterrupt(digitalPinToInterrupt(rxPin),beamEdge,CHANGE);
   if (!fatalHardware) ledcWrite(irChannel,128);
   paint();
+}
+PhoneState phoneState(uint64_t now) {
+  PhoneState s;
+  s.boot=bootId; s.attempt=controller->attempt; s.metres=distance; s.state=controller->state;
+  s.lanes=controller->lanes; s.flying=controller->mode==Mode::Flying; s.startClear=beam.clear(now);
+  s.finish=controller->finishStatus(now);
+  const char* why=nullptr;
+  if (fatalHardware) why=controller->reason;
+  else if (!s.flying || s.lanes!=1) why="Select one lane and Flying on ST-1";
+  else if (controller->active()) s.canCancel=true;
+  else if (remotes.pairing(now)) why="Pairing a remote on ST-1";
+  else if (remotes.controlled(now)) {
+    snprintf(s.reason,sizeof(s.reason),"Remote R%u has control",remotes.holder());
+    why=s.reason;
+  }
+  else if (efforts.room()<s.lanes) why="Effort queue full";
+  else if (now<kPeerUs) why="Discovering sensors";
+  else if (!(why=controller->readiness(now,s.startClear,false))) s.canArm=true;
+  if (s.state==State::Complete && (controller->finished&1)) s.ms=wholeMs(controller->results[0]);
+  if (why!=s.reason) snprintf(s.reason,sizeof(s.reason),"%s",why?why:(s.state==State::Fault?controller->reason:"Ready"));
+  return s;
 }
 void loop() {
   uint64_t now=nowUs(); const State before=controller->state;
@@ -495,7 +577,13 @@ void loop() {
   }
   if (!remotes.pairing(now)) pairingShown=false;
   // CANCEL wins over simultaneous GO. Neither acts while pairing has the buttons.
-  if (!pairingNow && pressed[2] && !fatalHardware) {
+  PhoneRequest request;
+  if (phoneOnline) request=phone::take();
+  now=nowUs();
+  const bool fromPhone=!pairingNow && request.action!=PhoneAction::None && request.applies(phoneState(now),now);
+  const bool phoneArm=fromPhone && request.action==PhoneAction::Arm;
+  const bool phoneCancel=fromPhone && request.action==PhoneAction::Cancel;
+  if (!pairingNow && (pressed[2] || phoneCancel) && !fatalHardware) {
     if (!controller->active()) remotes.release();  // CANCEL on ST-1 also releases remote control.
     doCancel(now);
   } else if (!pairingNow && !fatalHardware) {
@@ -517,6 +605,8 @@ void loop() {
     if (pressed[3]) {
       if (controller->state==State::Armed && controller->mode==Mode::Standing) doGo(now);
       else doArm(now);
+    } else if (phoneArm && !modeTap && !distanceHeld && !lanesTap && !pairHeld && !uploadHeld) {
+      doArm(now);  // Flying, one lane: the phone never sends GO.
     }
   }
   now=nowUs();
@@ -566,6 +656,23 @@ void loop() {
       pixels.setPixelColor(i,color);
     }
     pixels.show(); lastPixels=now;
+  }
+  if (phoneOnline) {
+    phone::service();
+    static uint64_t lastClients=0;
+    if (now-lastClients>=500000) {
+      lastClients=now;
+      const uint8_t c=phone::clients();
+      // Swap between the join screen and the normal one as soon as allowed.
+      if ((c==0)!=(phoneClients==0)) { dirty=true; lastPaint=0; }
+      phoneClients=c;
+    }
+  }
+  // Publish before a slow eInk refresh. The HTTP task only reads this snapshot.
+  static uint64_t lastPhoneStatus=0;
+  if (phoneOnline && (before!=controller->state || now-lastPhoneStatus>=100000)) {
+    phone::publish(phoneState(now));
+    lastPhoneStatus=now;
   }
   // Finish cancellation repeats before entering the blocking display driver.
   if (dirty && !controller->active() && now>=cancelUntil && now-lastPaint>=3000000) paint();

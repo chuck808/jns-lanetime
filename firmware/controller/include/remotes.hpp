@@ -39,6 +39,8 @@ class Remotes {
   }
   uint8_t count() const { uint8_t n=0; for (auto& s:slots_) n+=s.used; return n; }
   uint8_t holder() const { return holder_; }
+  // A holder that has not gone quiet still has control: other controllers may not ARM.
+  bool controlled(uint64_t now) const { return holder_ && heard(holder_,now,kSilentUs); }
   // Battery percent last reported (255 = unknown), and whether it has been heard lately.
   uint8_t battery(uint8_t slot) const { return paired(slot)?slots_[slot-1].battery:255; }
   bool present(uint8_t slot,uint64_t now) const { return paired(slot) && heard(slot,now,kPresentUs); }

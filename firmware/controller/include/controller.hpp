@@ -63,6 +63,13 @@ class Controller {
     }
     return false;
   }
+  const char* finishStatus(uint64_t now) const {
+    const Peer* peer=find(now,Role::Finish,1);
+    if (!peer) return "No status";
+    if (peer->packet.flags&jns::Fault) return "Fault";
+    if (peer->packet.flags&jns::Ready) return "Ready";
+    return "Present";
+  }
   const char* readiness(uint64_t now,bool clear,bool acknowledgements) const {
     if (conflict(now)) return "Duplicate role / controller";
     if (mode==Mode::Flying && (!acknowledgements || !(started&1)) && !clear) return "Lane 1 beam not clear";

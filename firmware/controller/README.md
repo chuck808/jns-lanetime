@@ -53,7 +53,7 @@ Use a USB data cable. If upload cannot find the board, hold BOOT0, press/release
 
 Both display variants use monochrome mode. For a legacy-board bench test, add `-DJNS_LEGACY_DISPLAY=1` to the bench environment's flags. Build dependencies are pinned in `platformio.ini`.
 
-Set `JNS_SYSTEM_ID` to the same unique value across this installation and use a common `JNS_RADIO_CHANNEL` (default 6). There is no AP, phone interface or pairing screen; ST-1 joins a router only during an upload, with ESP-NOW stopped. Broadcast is unencrypted: system ID prevents accidental mixing, not deliberate impersonation.
+Set `JNS_SYSTEM_ID` to the same unique value across this installation and use a common `JNS_RADIO_CHANNEL` (default 6). ST-1 runs its own Wi-Fi hotspot for the [phone controller](#phone-controller-for-the-one-lane-test) on the timing channel, and joins a router only during an upload, with ESP-NOW and the hotspot stopped. Broadcast is unencrypted: system ID prevents accidental mixing, not deliberate impersonation.
 
 ## Controls
 
@@ -167,3 +167,34 @@ On the bench, check screen variant/buttons, carrier waveform/current, receiver p
 - [Adafruit ThinkInk drivers](https://github.com/adafruit/Adafruit_EPD).
 - [TSSP770 datasheet](https://www.vishay.com/docs/82470/tssp770.pdf) and [Vishay application overview](https://www.vishay.com/docs/80067/appoverview.pdf), including continuous-carrier support.
 - [ESP-NOW API/callback guidance](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s2/api-reference/network/esp_now.html).
+
+## Phone controller for the one-lane test
+
+Flash the live `magtag` image (or `magtag_legacy` for the older panel). While ST-1
+is idle and no phone is joined, the eInk shows a QR code: scan it with the phone's
+camera and tap **Join**. ST-1 answers like a hotel Wi-Fi sign-in page, so the phone
+then opens the controls by itself (on an iPhone they open in the sign-in sheet; if
+you close it, choose to stay connected without internet and open
+**http://192.168.4.1** in Safari). The screen also shows the network name and an
+8-character key without look-alike characters, for typing if a camera cannot scan.
+The key is kept across reboots; older 12-character keys are replaced. Once a phone
+has joined, the normal screen returns. The bench image keeps its existing isolated
+operation.
+
+Select Flying, one lane and 10 m using ST-1's physical controls. The phone shows
+the actual saved setup. Tap **Arm lane**, wait for **Armed**, break the start
+and finish beams, compare the time with LN-1, then tap **Arm next run**.
+Cancel is available during the attempt. A sleeping or disconnected phone can
+return to the current attempt. FN-1 readiness is its reported sensor status.
+A phone command is checked against the boot, attempt and distance it was issued for.
+
+The phone and the [coach remotes](#coach-remotes) share ST-1. While a remote
+holds control (and has been heard in the last 30 s) the phone cannot arm and
+says which remote has it; nor can it arm while ST-1 is pairing a remote. The
+phone's Cancel always works during an attempt, like ST-1's and every remote's.
+
+ST-1 serves the page locally on the ESP-NOW channel. Upload remains on the
+existing physical hold gesture. During an upload the phone disconnects and can
+rejoin when timing resumes. The existing volatile 64-effort queue limit applies.
+Bench-check a lost phone connection, physical cancel, reconnection after upload
+and reference timing with the dashboard open before the first track run.
