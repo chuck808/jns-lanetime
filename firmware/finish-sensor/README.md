@@ -1,6 +1,6 @@
 # FN-1–FN-4 finish-sensor prototypes
 
-Firmware for the DFRobot Beetle ESP32-C6 (DFR1117), and the earlier ESP32-C3-DevKitM-1 reference board, with a 38 kHz IR driver, active-low receiver and a status NeoPixel on the C6. Captures qualified finish edges, computes an elapsed timestamp difference in ST-1 time and repeats Result for the controller and lane display. Lane 1 accepts START from ST-1; lanes 2–4 discover and bind their corresponding external start post. All lanes receive Standing GO from ST-1. This completes the software timing path for four lanes; physical timing remains unvalidated.
+Firmware for the DFRobot FireBeetle 2 ESP32-C6 (DFR1075), the Beetle ESP32-C6 (DFR1117) prototype, and the earlier ESP32-C3-DevKitM-1 reference board, with a 38 kHz IR driver, active-low receiver and a status NeoPixel on the C6. Captures qualified finish edges, computes an elapsed timestamp difference in ST-1 time and repeats Result for the controller and lane display. Lane 1 accepts START from ST-1; lanes 2–4 discover and bind their corresponding external start post. All lanes receive Standing GO from ST-1. This completes the software timing path for four lanes; physical timing remains unvalidated.
 
 One common target supports all four lanes, selected by build environment. FN-1 differs physically (no opposite-face reflector), not in its optical timing algorithm.
 
@@ -16,8 +16,9 @@ pio device monitor -d firmware/finish-sensor -b 115200
 
 | Environment | Board | Behaviour |
 | --- | --- | --- |
-| `c6_fn1`–`c6_fn4` | Beetle ESP32-C6 | Live ESP-NOW, 38 kHz optical drive and status NeoPixel, lane fixed at build time |
-| `c6_fn1_sync` | Beetle ESP32-C6 | Live ESP-NOW, optical drive disabled; accepts bench GPIO edges |
+| `c6_fn1`–`c6_fn4` | FireBeetle 2 ESP32-C6 | Live ESP-NOW, 38 kHz optical drive and status NeoPixel, lane fixed at build time |
+| `c6_fn1_sync` | FireBeetle 2 ESP32-C6 | Live ESP-NOW, optical drive disabled; accepts bench GPIO edges |
+| `beetle_fn1`–`beetle_fn4`, `beetle_fn1_sync` | Beetle ESP32-C6 | As the `c6_` builds, for the earlier Beetle prototype |
 | `c3_fn1`–`c3_fn4` | ESP32-C3-DevKitM-1 | Live ESP-NOW and 38 kHz optical drive, lane fixed at build time |
 | `c3_fn1_sync`, `c3_fn2_sync` | ESP32-C3-DevKitM-1 | Live ESP-NOW, optical drive disabled; accepts bench GPIO edges |
 
@@ -29,12 +30,14 @@ The C6 boards are flashed over their USB-C port. If the port does not appear, ho
 
 Set the same `JNS_SYSTEM_ID` and `JNS_RADIO_CHANNEL` as ST-1 and the lane displays. Defaults match their prototypes. Choose the environment for the physically labelled lane; changing the lane requires reflashing. A nonzero random boot token changes on every reboot. No attempt resumes after restart; the controller must cancel/rearm.
 
-## Beetle ESP32-C6 wiring
+## ESP32-C6 wiring (FireBeetle 2 and Beetle)
 
-| Function | Beetle pin | Notes |
+Both DFRobot C6 boards use the same GPIO numbers; find them by the GPIO labels on each board's silkscreen.
+
+| Function | GPIO | Notes |
 | --- | --- | --- |
 | IR emitter signal (In) | GPIO 6 | 38 kHz, 50% duty, hardware LEDC. Signal only |
-| IR emitter V+ | 5 V rail from the boost module | **Not** the Beetle's 3V3: the emitter draws about 400 mA when pulsing at 5 V |
+| IR emitter V+ | 5 V rail from the boost module | **Not** the board's 3V3: the emitter draws about 400 mA when pulsing at 5 V |
 | Receiver signal | GPIO 7 | Active LOW while the beam return is detected; pull-up makes disconnection read broken |
 | Receiver power | 3V3 | Must be 3.3 V, so its output never exceeds the C6's input limit |
 | Status NeoPixel data | GPIO 22 | See *Status light* below |
@@ -47,7 +50,7 @@ Pins avoided on purpose: GPIO 4, 5, 8, 9 and 15 are the C6's strapping pins (rea
 
 Fit a 220–470 µF capacitor across the emitter's V+ and GND, at the emitter. Join every ground. On the bench, use either USB-C or the boost module to power the board rather than both at once, unless you have checked how this board's VIN pin is joined to its USB supply.
 
-If the NeoPixel is an RGBW part (SK6812 RGBW, as on some Adafruit button boards), set `-DJNS_PIXEL_RGBW=1` in the `[c6]` section of `platformio.ini`; otherwise the colours will be wrong. `-DJNS_PIXEL_BRIGHTNESS` (default 48 of 255) sets its brightness.
+If the NeoPixel is an RGBW part (SK6812 RGBW, as on some Adafruit button boards), set `-DJNS_PIXEL_RGBW=1` in the `[c6_common]` section of `platformio.ini`; otherwise the colours will be wrong. `-DJNS_PIXEL_BRIGHTNESS` (default 48 of 255) sets its brightness.
 
 ### Status light
 
