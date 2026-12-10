@@ -78,11 +78,12 @@ void sent(const uint8_t*,esp_now_send_status_t) { sendDone(); }
 // 38 kHz, 50% duty IR carrier on the LEDC hardware. False if the frequency is not met.
 bool startCarrier() {
 #if ESP_ARDUINO_VERSION_MAJOR>=3
-  if (!ledcAttach(JNS_IR_TX,38000,8)) return false;
+  if (!ledcAttach(JNS_IR_TX,38000,8) || !ledcWrite(JNS_IR_TX,128)) return false;
+  // Core 3.x reports 0 Hz while the duty is 0, so check only once the carrier is running.
   const uint32_t hz=ledcReadFreq(JNS_IR_TX);
   Serial.printf("IR carrier %lu Hz\n",(unsigned long)hz);
-  if (hz<37500 || hz>38500) return false;
-  return ledcWrite(JNS_IR_TX,128);
+  if (hz>=37500 && hz<=38500) return true;
+  ledcWrite(JNS_IR_TX,0); return false;
 #else
   const double hz=ledcSetup(0,38000,8);
   ledcAttachPin(JNS_IR_TX,0);
