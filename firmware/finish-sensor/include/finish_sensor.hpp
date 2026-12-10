@@ -13,7 +13,7 @@ constexpr uint64_t kBurstUs=500000;
 class FinishSensor {
  public:
   FinishSensor(uint32_t system,uint32_t boot,uint8_t lane=1):system_(system),boot_(boot),lane_(lane) {
-    if (lane<1 || lane>4) hardwareFault();
+    if (lane<1 || lane>4) hardwareFault("lane outside 1-4");
   }
   FinishState state() const { return state_; }
   uint64_t elapsed() const { return elapsed_; }
@@ -21,8 +21,11 @@ class FinishSensor {
   bool ready(uint64_t now) const { return !locked_ && online_ && clock_.ready(now) && clear(now) && startReady(now); }
   // Latched fault: only a restart recovers.
   bool faulted() const { return locked_; }
-  void hardwareFault() { locked_=true; invalidate(); }
-  void overflow() { hardwareFault(); } // Lost edges/control messages cannot be reconstructed.
+  // Why the first fault latched, for the serial log.
+  const char* faultReason() const { return why_; }
+  void hardwareFault(const char* why="hardware") { if (!locked_) why_=why; locked_=true; invalidate(); }
+  // Lost edges/control messages cannot be reconstructed.
+  void overflow(const char* why="events lost") { hardwareFault(why); }
   void edge(bool broken,uint64_t at) {
     beam_.edge(broken,at); takeBreak();
   }
@@ -53,7 +56,7 @@ class FinishSensor {
   void receive(const uint8_t* mac,const Packet& p,uint64_t at) {
     if (locked_ || p.system!=system_ || !p.boot) return;
     // A second finish post claiming this lane cannot safely share the set.
-    if (p.role==Role::Finish && p.lane==lane_ && p.kind==Kind::Status) { hardwareFault(); return; }
+    if (p.role==Role::Finish && p.lane==lane_ && p.kind==Kind::Status) { hardwareFault("another finish post has this lane"); return; }
     if (lane_>1 && p.role==Role::Start && p.lane==lane_) {
       externalStart(mac,p,at); return;
     }
@@ -62,14 +65,14 @@ class FinishSensor {
       if (p.kind!=Kind::Status) return;
       memcpy(controller_,mac,6); bound_=true;
     } else if (memcmp(controller_,mac,6)) {
-      if (p.kind==Kind::Status) hardwareFault();
+      if (p.kind==Kind::Status) hardwareFault("a second ST-1 is on air");
       return;
     }
     if (session_!=p.session) {
       if (p.kind!=Kind::Status) return;
       for (uint8_t i=0;i<retiredCount_;++i) if (retiredSessions_[i]==p.session) return;
       if (session_) {
-        if (retiredCount_==8) { hardwareFault(); return; }
+        if (retiredCount_==8) { hardwareFault("ST-1 restarted too often"); return; }
         retiredSessions_[retiredCount_++]=session_;
       }
       startKnown_=false;
@@ -77,7 +80,7 @@ class FinishSensor {
       // Retire the attempt already in progress at discovery/reboot; never resume it.
       attempt_=p.attempt; mode_=p.mode; mask_=p.mask; resetAttempt(); state_=FinishState::Idle;
     }
-    if (p.boot!=controllerBoot_) { hardwareFault(); return; }
+    if (p.boot!=controllerBoot_) { hardwareFault("ST-1 boot changed mid-session"); return; }
     if (p.kind==Kind::Status) {
       if (!p.value || p.value<=lastRemote_) return;
       if (online_ && at>=lastStatus_ && at-lastStatus_>3000000) { clock_=Timebase(); invalidate(); }
@@ -151,7 +154,7 @@ class FinishSensor {
     if (p.kind==Kind::Status) {
       // A fresh second identity is a conflict, not a replacement post.
       if (startKnown_ && memcmp(startMac_,mac,6) && (adopted() || startFresh(at))) {
-        hardwareFault(); return;
+        hardwareFault("two start posts for this lane"); return;
       }
       if (adopted() && startKnown_ && p.boot!=startStatus_.boot) { invalidate(); return; }
       if (adopted() && p.attempt<attempt_) return; // Delayed status cannot refresh the peer.
@@ -198,6 +201,7 @@ class FinishSensor {
   uint8_t lane_,startMac_[6]={},controller_[6]={},mask_=1,count_=0,retiredCount_=0;
   uint64_t session_=0,retiredSessions_[8]={},lastStatus_=0,lastRemote_=0,armLocal_=0,armRemote_=0,
       startRemote_=0,elapsed_=0,startSeen_=0,lastBreak_=0,breaks_[8]={};
+  const char* why_="";
   bool startKnown_=false,bound_=false,online_=false,locked_=false,haveStart_=false,sealed_=false,seenBreak_=false;
   Mode mode_=Mode::Flying;
   FinishState state_=FinishState::Idle;
