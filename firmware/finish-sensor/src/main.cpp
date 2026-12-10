@@ -79,7 +79,9 @@ void sent(const uint8_t*,esp_now_send_status_t) { sendDone(); }
 bool startCarrier() {
 #if ESP_ARDUINO_VERSION_MAJOR>=3
   if (!ledcAttach(JNS_IR_TX,38000,8) || !ledcWrite(JNS_IR_TX,128)) return false;
-  // Core 3.x reports 0 Hz while the duty is 0, so check only once the carrier is running.
+  // Core 3.x reports 0 Hz while the duty reads 0, and a new duty only latches at the next
+  // period (26 us), so let the carrier run for a millisecond before checking it.
+  delay(1);
   const uint32_t hz=ledcReadFreq(JNS_IR_TX);
   Serial.printf("IR carrier %lu Hz\n",(unsigned long)hz);
   if (hz>=37500 && hz<=38500) return true;
