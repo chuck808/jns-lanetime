@@ -40,6 +40,15 @@ Adafruit_NeoPixel pixels(4,1,NEO_GRB+NEO_KHZ800);
 Preferences preferences;
 Controller* controller=nullptr;
 Beam beam;
+struct ClubTrial {
+  bool enabled=false, cycling=false;
+  uint32_t revision=0, hold=10, starts=0, finishes=0, faults=0, timeouts=0;
+  uint64_t due=0, lastReport=0, sentAt=0, deadline=0;
+  Maintenance fn, request;
+  const char* feedback="";
+  bool linked(uint64_t now) const { return lastReport && now>=lastReport && now-lastReport<2000000; }
+  void pause() { cycling=false; due=0; }
+} trial;
 uint64_t sessionId=0, lastHeartbeat=0, lastArmSend=0, lastPaint=0, toneUntil=0;
 uint64_t lastPixels=0, cancelUntil=0, lastCancel=0, lastGoSend=0, lastStartSend=0;
 uint64_t lastRevealSend=0, sentRevealAt=0;
@@ -66,7 +75,9 @@ uint64_t nowUs() { return uint64_t(esp_timer_get_time()); }
 void received(const uint8_t* mac,const uint8_t* data,int size) {
   if (size!=int(kPacketSize)) return;
   Packet p;
-  if (!decode(data,size,p) || p.system!=JNS_SYSTEM_ID) return;
+  Maintenance m;
+  if ((!decode(data,size,p) || p.system!=JNS_SYSTEM_ID) &&
+      (!m.read(data,JNS_SYSTEM_ID) || m.command)) return;
   Received r; memcpy(r.mac,mac,6); memcpy(r.data,data,kPacketSize); r.at=nowUs();
   if (xQueueSend(radioQueue,&r,0)!=pdTRUE) {
     portENTER_CRITICAL(&radioLock); overflow=true; portEXIT_CRITICAL(&radioLock);
@@ -96,6 +107,8 @@ Packet packet(Kind kind) {
   if (kind==Kind::Reveal) p.finishedMask=controller->finished;
   if (kind==Kind::Status) {
     // For remotes: who holds control, whether ST-1 is in fault, and whether ARM would work now.
+    // Controller Status only: Cued + Armed on one-lane Flying renews the display wait.
+    if (controller->anonymous && controller->state==State::Armed) p.flags|=jns::Cued;
     p.finishedMask=uint8_t(remotes.holder()|(controller->state==State::Fault?kControllerFault:0));
     if (efforts.room()>=controller->lanes && controller->armable(nowUs(),beam.clear(nowUs()))) p.flags|=jns::Ready;
   }
@@ -105,7 +118,7 @@ Packet packet(Kind kind) {
   if (controller->mode==Mode::Standing || beam.clear(nowUs())) p.flags|=jns::Ready;
   return p;
 }
-bool transmit(Kind kind,uint64_t value=0) {
+bool transmit(Kind kind,uint64_t value=0,bool maintenance=false) {
   if (JNS_BENCH) return true; // No radio traffic in the standalone demo.
   if (!radioReady) return false;
   portENTER_CRITICAL(&radioLock);
@@ -114,9 +127,12 @@ bool transmit(Kind kind,uint64_t value=0) {
   portEXIT_CRITICAL(&radioLock);
   if (busy) return false; // Callers retry; timing values are timestamps, not arrival times.
   auto p=packet(kind); p.value=value;
+  if (kind==Kind::Arm && controller->anonymous) p.value=freeArm;
+  uint8_t wire[kPacketSize];
+  if (maintenance) trial.request.write(wire,JNS_SYSTEM_ID);
   if (kind==Kind::Status) p.value=nowUs(); // Common timebase sample for every peer.
-  uint8_t bytes[kPacketSize]; encode(p,bytes);
-  if (esp_now_send(broadcastMac,bytes,sizeof(bytes))!=ESP_OK) {
+  if (!maintenance) encode(p,wire);
+  if (esp_now_send(broadcastMac,wire,sizeof(wire))!=ESP_OK) {
     portENTER_CRITICAL(&radioLock); radioBusy=false; portEXIT_CRITICAL(&radioLock);
     return false;
   }
@@ -320,6 +336,7 @@ void saveRemotes() {
 void takeClosed() {
   if (!controller->closed.pending) return;
   controller->closed.pending=false;
+  if (controller->anonymous) { controller->closed=Closed(); return; } // No RAM queue, serial effort or upload.
   if (!efforts.add(controller->closed,bootId,distance)) {
     if (Serial.availableForWrite()>80) Serial.println("EFFORTS not queued: queue full");
     return;
@@ -335,6 +352,7 @@ void takeClosed() {
 void benchPeers(uint64_t now);
 // The same actions for ST-1's own buttons and for remotes.
 void doCancel(uint64_t now) {
+  trial.pause(); ++trial.revision;
   controller->cancel(); cancelUntil=now+2000000; transmit(Kind::Cancel); dirty=true;
 }
 bool doGo(uint64_t now) {
@@ -344,15 +362,18 @@ bool doGo(uint64_t now) {
   return true;
 }
 bool doArm(uint64_t now) {
-  if (controller->active()) return false;
+  if (controller->active() || (trial.enabled && controller->state==State::Fault)) return false;
   // Never start an attempt whose efforts could not be kept.
-  if (efforts.room()<controller->lanes) {
+  if (trial.deadline || (trial.enabled && (!trial.linked(now) || !trial.fn.config.on || !trial.fn.clear ||
+      distance!=10 || remotes.controlled(now) || now<cancelUntil))) return false;
+  if (!trial.enabled && efforts.room()<controller->lanes) {
     snprintf(notice,sizeof(notice),"Upload queue full - hold CANCEL to upload");
     controller->reason=notice; dirty=true; return false;
   }
   // No eInk refresh here: it would age readiness observations before ARM.
   now=nowUs(); benchPeers(now);
-  if (controller->arm(now,beam.clear(now))) { cancelUntil=0; lastArmSend=0; return true; }
+  if (controller->arm(now,beam.clear(now),trial.enabled)) {
+    trial.cycling=trial.enabled; trial.due=0; trial.feedback=""; cancelUntil=0; lastArmSend=0; return true; }
   dirty=true; return false;
 }
 void handleRemote(const uint8_t* mac,const Packet& p,uint64_t at) {
@@ -361,9 +382,9 @@ void handleRemote(const uint8_t* mac,const Packet& p,uint64_t at) {
   const uint64_t now=nowUs();
   RemoteView v;
   v.session=sessionId; v.attempt=controller->attempt; v.active=controller->active();
-  v.armable=!fatalHardware && efforts.room()>=controller->lanes && controller->armable(now,beam.clear(now));
+  v.armable=!trial.enabled && !trial.deadline && !fatalHardware && efforts.room()>=controller->lanes && controller->armable(now,beam.clear(now));
   v.canGo=!fatalHardware && controller->state==State::Armed && controller->mode==Mode::Standing;
-  v.canReveal=!fatalHardware && controller->state==State::Running;
+  v.canReveal=!trial.enabled && !fatalHardware && controller->state==State::Running;
   (void)at;
   uint8_t seen[6]; const bool hadCandidate=remotes.candidate(seen);
   RemoteOutcome o=remotes.handle(mac,p,c,v,now);
@@ -474,7 +495,10 @@ void setup() {
   SPI.begin(36,37,35,8); display.begin(THINKINK_MONO); display.setRotation(0);
   beam.edge(digitalRead(rxPin)!=LOW,nowUs());
   if (edgeQueue) attachInterrupt(digitalPinToInterrupt(rxPin),beamEdge,CHANGE);
-  if (!fatalHardware) ledcWrite(irChannel,128);
+  Optics initial;
+  initial.restore(preferences.getUInt("optics",0));
+  if (!fatalHardware) ledcWrite(irChannel,initial.pwm);
+  beam.configure(initial,digitalRead(rxPin)!=LOW,nowUs());
   paint();
 }
 PhoneState phoneState(uint64_t now) {
@@ -482,6 +506,15 @@ PhoneState phoneState(uint64_t now) {
   s.boot=bootId; s.attempt=controller->attempt; s.metres=distance; s.state=controller->state;
   s.lanes=controller->lanes; s.flying=controller->mode==Mode::Flying; s.startClear=beam.clear(now);
   s.finish=controller->finishStatus(now);
+  if (s.state==State::Fault && !fatalHardware) s.canCancel=true;
+  s.st.config=beam.config; s.st.clear=s.startClear; s.st.stats=beam.stats;
+  s.fn=trial.fn; s.linked=trial.linked(now); s.revision=trial.revision;
+  s.cycling=trial.cycling; s.freeRide=trial.enabled; s.hold=trial.hold;
+  s.remaining=trial.due>now?(trial.due-now+999999)/1000000:0;
+  s.starts=trial.starts; s.finishes=trial.finishes; s.faults=trial.faults; s.timeouts=trial.timeouts;
+  s.feedback=trial.feedback; s.waiting=trial.deadline!=0;
+  s.editable=!fatalHardware && !controller->active() && !trial.cycling && !trial.deadline &&
+     !remotes.controlled(now) && !remotes.pairing(now) && now>=cancelUntil;
   const char* why=nullptr;
   if (fatalHardware) why=controller->reason;
   else if (!s.flying || s.lanes!=1) why="Select one lane and Flying on ST-1";
@@ -491,13 +524,51 @@ PhoneState phoneState(uint64_t now) {
     snprintf(s.reason,sizeof(s.reason),"Remote R%u has control",remotes.holder());
     why=s.reason;
   }
-  else if (efforts.room()<s.lanes) why="Effort queue full";
+  else if (trial.enabled && s.state==State::Fault) why=controller->reason;
+  else if (trial.deadline) why="Waiting for FN-1 settings";
+  else if (trial.enabled && !s.linked) why="Waiting for FN-1 diagnostics";
+  else if (trial.enabled && (!s.fn.clear || !s.fn.config.on)) why="Finish beam not clear";
+  else if (trial.enabled && now<cancelUntil) why="Resetting";
+  else if (!trial.enabled && efforts.room()<s.lanes) why="Effort queue full";
   else if (now<kPeerUs) why="Discovering sensors";
   else if (!(why=controller->readiness(now,s.startClear,false))) s.canArm=true;
+  if (trial.cycling) { s.canArm=false; s.canCancel=true; }
   if (s.state==State::Complete && (controller->finished&1)) s.ms=wholeMs(controller->results[0]);
   if (why!=s.reason) snprintf(s.reason,sizeof(s.reason),"%s",why?why:(s.state==State::Fault?controller->reason:"Ready"));
   return s;
 }
+void fieldCommand(const PhoneRequest& r,uint64_t now) {
+  ++trial.revision;
+  if (r.action==PhoneAction::Pause) {
+    doCancel(now); trial.feedback="Paused"; return;
+  }
+  if (controller->state!=State::Idle) doCancel(now);
+  if (r.action==PhoneAction::Setup) {
+    trial.enabled=r.target; trial.hold=r.seconds;
+    controller->mode=Mode::Flying; controller->lanes=1; distance=10;
+    trial.feedback="Setup applied for this boot"; dirty=true; return;
+  }
+  if (r.action==PhoneAction::Clear) {
+    trial.starts=trial.finishes=trial.faults=trial.timeouts=0;
+    beam.stats=Readings();
+  }
+  if (r.target) {
+    const uint32_t previous=trial.request.boot==trial.fn.boot?trial.request.seq:0;
+    trial.request=trial.fn;
+    if (trial.request.seq<previous) trial.request.seq=previous;
+    trial.request.command=r.action==PhoneAction::Clear?3:r.operation;
+    trial.request.config=r.config;
+    ++trial.request.seq;
+    trial.deadline=now+4500000; trial.sentAt=0;
+    trial.feedback="Waiting for FN-1 acknowledgement";
+  } else if (r.action==PhoneAction::Tune) {
+    ledcWrite(irChannel,r.config.on?r.config.pwm:0);
+    beam.configure(r.config,digitalRead(rxPin)!=LOW,nowUs());
+    trial.feedback=r.operation==1?"ST-1 applied":
+      preferences.putUInt("optics",r.config.settings())==4?"ST-1 applied and saved":"ST-1 applied, save failed";
+  } else trial.feedback="Local counters cleared";
+}
+
 void loop() {
   uint64_t now=nowUs(); const State before=controller->state;
   serviceCues();
@@ -505,6 +576,18 @@ void loop() {
     Received r;
     while (xQueueReceive(radioQueue,&r,0)==pdTRUE) {
       Packet p;
+      Maintenance m;
+      if (m.read(r.data,JNS_SYSTEM_ID)) {
+        if (!m.command && m.session==sessionId && controller->finishIdentity(r.mac,m.boot,r.at) &&
+            r.at>trial.lastReport && (trial.fn.boot!=m.boot || m.seq>=trial.fn.seq)) {
+          trial.fn=m; trial.lastReport=r.at;
+          if (trial.deadline && m.boot==trial.request.boot && m.seq==trial.request.seq) {
+            trial.deadline=0;
+            trial.feedback=m.failed?"FN-1 apply or save failed":"FN-1 acknowledged";
+          }
+        }
+        continue;
+      }
       if (nowUs()-r.at>kPeerUs || !decode(r.data,sizeof(r.data),p)) continue;
       if (p.role==Role::Remote) handleRemote(r.mac,p,r.at);  // Never a timing peer.
       else if (p.kind!=Kind::Command) controller->observe(r.mac,p,r.at);
@@ -519,13 +602,16 @@ void loop() {
   portEXIT_CRITICAL(&edgeLock);
   if (lostEdge) {
     if (controller->active()) controller->fail("Beam edge queue overflow");
-    beam=Beam(); beam.edge(digitalRead(rxPin)!=LOW,nowUs());
+    beam.configure(beam.config,digitalRead(rxPin)!=LOW,nowUs());
   }
   now=nowUs(); beam.advance(now);
   uint64_t eventAt;
   if (beam.take(eventAt) && eventAt>=controller->since && controller->mode==Mode::Flying) {
     if (controller->state==State::Preparing) controller->fail("Beam broke while preparing");
-    else if (controller->localStart(eventAt) && transmit(Kind::Start,eventAt)) lastStartSend=nowUs();
+    else if (controller->localStart(eventAt)) {
+      ++trial.starts;
+      if (transmit(Kind::Start,eventAt)) lastStartSend=nowUs();
+    }
   }
   benchPeers(now); controller->tick(now,beam.clear(now));
   portENTER_CRITICAL(&radioLock);
@@ -533,6 +619,18 @@ void loop() {
   bool radioError=overflow; sendFailed=false; overflow=false;
   portEXIT_CRITICAL(&radioLock);
   if (radioError && controller->active()) controller->fail("Radio queue / send fault");
+  if (trial.deadline && now>=trial.deadline) {
+    trial.deadline=0; trial.feedback="FN-1 unconfirmed. Check settings before retrying";
+  }
+  if (before!=controller->state && controller->state==State::Fault) {
+    ++trial.faults;
+    if (controller->started && !controller->finished && controller->expired(now)) ++trial.timeouts;
+    trial.pause(); trial.feedback="Fault. Cancel to reset before resuming.";
+  }
+  if (before!=controller->state && controller->state==State::Complete) {
+    if (controller->finished&1) ++trial.finishes;
+    if (trial.cycling) trial.due=now+uint64_t(trial.hold)*1000000;
+  }
   bool pressed[4];
   const bool idle=!controller->active() && !fatalHardware;
   for (int i=0;i<4;++i) pressed[i]=button[i].update(digitalRead(buttons[i])==LOW,now,
@@ -570,7 +668,7 @@ void loop() {
     // The window ran out with nobody accepted.
     pairingShown=false; snprintf(notice,sizeof(notice),"Pairing closed");
     controller->reason=notice; dirty=true; lastPaint=0;
-  } else if (pairHeld && !controller->active() && !fatalHardware && !JNS_BENCH) {
+  } else if (pairHeld && !trial.cycling && !controller->active() && !fatalHardware && !JNS_BENCH) {
     remotes.openPairing(now); pairingShown=true;
     snprintf(notice,sizeof(notice),"Pairing 30 s: switch remote on holding both");
     controller->reason=notice; dirty=true; lastPaint=0;
@@ -585,10 +683,13 @@ void loop() {
   const bool phoneCancel=fromPhone && request.action==PhoneAction::Cancel;
   if (!pairingNow && (pressed[2] || phoneCancel) && !fatalHardware) {
     if (!controller->active()) remotes.release();  // CANCEL on ST-1 also releases remote control.
-    doCancel(now);
-  } else if (!pairingNow && !fatalHardware) {
-    if (revealHeld) controller->reveal(now);
+    doCancel(now); trial.feedback="Stopped";
+  } else if (!pairingNow && !fatalHardware && fromPhone && request.action>=PhoneAction::Setup) {
+    fieldCommand(request,now);
+  } else if (!pairingNow && !fatalHardware && !trial.cycling) {
+    if (!trial.enabled && revealHeld) controller->reveal(now);
     if (!controller->active() && (modeTap || distanceHeld || lanesTap)) {
+      trial.enabled=false; ++trial.revision;
       const bool retire=controller->state!=State::Idle;
       controller->cancel();
       if (retire) { cancelUntil=now+2000000; transmit(Kind::Cancel); }
@@ -601,7 +702,7 @@ void loop() {
       if (lanesTap) controller->lanes=controller->lanes%4+1;
       saveSettings(); dirty=true;
     }
-    if (uploadHeld && !controller->active() && now>=cancelUntil) uploadSession();
+    if (!trial.enabled && uploadHeld && !controller->active() && now>=cancelUntil) uploadSession();
     if (pressed[3]) {
       if (controller->state==State::Armed && controller->mode==Mode::Standing) doGo(now);
       else doArm(now);
@@ -610,6 +711,12 @@ void loop() {
     }
   }
   now=nowUs();
+  if (trial.cycling && trial.due && now>=trial.due && controller->state==State::Complete) {
+    if (!trial.linked(now) || remotes.controlled(now) || fatalHardware || controller->conflict(now) ||
+        !strcmp(controller->finishStatus(now),"Fault")) {
+      trial.pause(); trial.feedback="Paused. Check finish link and control";
+    } else if (controller->armable(now,beam.clear(now)) && trial.fn.clear) doArm(now);
+  }
   // Repeat the same immutable schedule; a busy/failed submission retries next loop.
   if (controller->state==State::Revealing && now<controller->revealAt &&
       (sentRevealAt!=controller->revealAt || now-lastRevealSend>=kRevealRepeatUs)) {
@@ -639,6 +746,8 @@ void loop() {
   if (now-lastHeartbeat>=500000) {
     if (transmit(Kind::Status)) lastHeartbeat=now;
   }
+  if (trial.deadline && !controller->active() && now-trial.sentAt>=250000 &&
+      transmit(Kind::Status,0,true)) trial.sentAt=now;
   if (now-lastPixels>=50000) {
     for (uint8_t i=0;i<4;++i) {
       uint32_t color=0;
@@ -675,6 +784,6 @@ void loop() {
     lastPhoneStatus=now;
   }
   // Finish cancellation repeats before entering the blocking display driver.
-  if (dirty && !controller->active() && now>=cancelUntil && now-lastPaint>=3000000) paint();
+  if (dirty && !trial.cycling && !controller->active() && now>=cancelUntil && now-lastPaint>=3000000) paint();
   delay(1);
 }

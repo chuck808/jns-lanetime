@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Preferences.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_timer.h>
@@ -75,18 +76,44 @@ void sent(const uint8_t*,esp_now_send_status_t) { sendDone(); }
 void received(const uint8_t* mac,const uint8_t* data,int length) { onPacket(mac,data,length); }
 void sent(const uint8_t*,esp_now_send_status_t) { sendDone(); }
 #endif
-// 38 kHz, 50% duty IR carrier on the LEDC hardware. False if the frequency is not met.
+Preferences calibration;
+Maintenance report;
+uint64_t reportAt=0;
+bool writePower(const Optics& c) {
+  const uint8_t duty=c.on?c.pwm:0;
+#if ESP_ARDUINO_VERSION_MAJOR>=3
+  return ledcWrite(JNS_IR_TX,duty);
+#else
+  ledcWrite(0,duty);
+  return ledcRead(0)==duty;
+#endif
+}
+void tune(const Maintenance& m,const uint8_t* mac) {
+  if (JNS_SYNC_BENCH || !m.command || !sensor->canTune(mac,m) ||
+      m.session!=report.session || m.seq<=report.seq) return;
+  report.seq=m.seq;
+  report.failed=false;
+  Beam& beam=sensor->optics();
+  if (m.command==3) beam.stats=Readings();
+  else if (!writePower(m.config)) { sensor->hardwareFault(); report.failed=true; }
+  else {
+    beam.configure(m.config,digitalRead(JNS_IR_RX)!=LOW,nowUs());
+    if (m.command==2 && calibration.putUInt("optics",m.config.settings())!=4) report.failed=true;
+  }
+  reportAt=0;
+}
+// 38 kHz, variable duty IR carrier on the LEDC hardware. False if the frequency is not met.
 bool startCarrier() {
 #if ESP_ARDUINO_VERSION_MAJOR>=3
   if (!ledcAttach(JNS_IR_TX,38000,8)) return false;
   const uint32_t hz=ledcReadFreq(JNS_IR_TX);
   if (hz<37500 || hz>38500) return false;
-  return ledcWrite(JNS_IR_TX,128);
+  return writePower(sensor->optics().config);
 #else
   const double hz=ledcSetup(0,38000,8);
   ledcAttachPin(JNS_IR_TX,0);
   if (hz<37500 || hz>38500) return false;
-  ledcWrite(0,128); return true;
+  return writePower(sensor->optics().config);
 #endif
 }
 void showLight(const LightView& v) {
@@ -108,11 +135,12 @@ void showLight(const LightView& v) {
   (void)v;
 #endif
 }
-bool transmit(const Packet& p) {
+bool transmit(const Packet& p,bool telemetry=false) {
   if (!radioReady) return false;
   portENTER_CRITICAL(&radioLock); const bool occupied=busy; if (!occupied) busy=true; portEXIT_CRITICAL(&radioLock);
   if (occupied) return false;
-  uint8_t bytes[kPacketSize]; encode(p,bytes);
+  uint8_t bytes[kPacketSize];
+  if (telemetry) report.write(bytes,JNS_SYSTEM_ID); else encode(p,bytes);
   if (esp_now_send(broadcastMac,bytes,sizeof(bytes))!=ESP_OK) {
     portENTER_CRITICAL(&radioLock); busy=false; portEXIT_CRITICAL(&radioLock); return false;
   }
@@ -127,6 +155,10 @@ void setup() {
 #endif
   uint32_t boot=esp_random(); if (!boot) boot=1;
   static FinishSensor instance(JNS_SYSTEM_ID,boot,JNS_LANE); sensor=&instance;
+  report.boot=boot;
+  if (JNS_LANE==1 && !JNS_SYNC_BENCH) {
+    if (calibration.begin("jns-fn1",false)) sensor->optics().config.restore(calibration.getUInt("optics",0));
+  } else sensor->optics().config.pwm=128;
   inbox=xQueueCreate(48,sizeof(Input));
   if (!inbox) { sensor->hardwareFault(); return; }
   WiFi.setAutoReconnect(false); WiFi.mode(WIFI_STA); WiFi.disconnect(); WiFi.setSleep(false);
@@ -155,6 +187,11 @@ void loop() {
         if (input.broken) watch.broke(input.at);
       }
     } else {
+      Maintenance m;
+      if (m.read(input.bytes,JNS_SYSTEM_ID)) {
+        if (nowUs()-input.at<100000) tune(m,input.mac);
+        continue;
+      }
       Packet p;
       if (decode(input.bytes,sizeof(input.bytes),p) && p.system==JNS_SYSTEM_ID) {
         if (nowUs()-input.at>100000) sensor->overflow();
@@ -178,6 +215,14 @@ void loop() {
         Serial.printf("FN-%u attempt=%lu elapsed_us=%llu (unvalidated)\n",unsigned(JNS_LANE),(unsigned long)result.attempt,(unsigned long long)result.value);
       resultAttempt=result.attempt; lastResult=now;
     }
+  }
+  if (JNS_LANE==1 && !JNS_SYNC_BENCH && now-reportAt>=500000) {
+    Packet p=sensor->status(now);
+    if (report.session!=p.session) { report.session=p.session; report.seq=0; report.failed=false; }
+    report.clear=sensor->clear(now);
+    report.config=sensor->optics().config;
+    report.stats=sensor->optics().stats;
+    if (report.session && transmit(p,true)) reportAt=now;
   }
   delay(1);
 }

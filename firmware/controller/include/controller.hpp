@@ -29,6 +29,16 @@ struct Peer {
 class Controller {
  public:
   Controller(uint32_t system,uint64_t session):system_(system),session_(session) {}
+  bool anonymous=false;
+  bool expired(uint64_t now) const {
+    if (anonymous && !startAt) return false;
+    const uint64_t origin=anonymous?startAt:since;
+    return now>=origin && now-origin>kAttemptUs;
+  }
+  bool finishIdentity(const uint8_t* mac,uint32_t boot,uint64_t now) const {
+    const Peer* peer=find(now,Role::Finish,1);
+    return peer && peer->packet.boot==boot && !memcmp(mac,peer->mac,6);
+  }
   State state=State::Idle;
   Mode mode=Mode::Flying;
   uint8_t lanes=1, started=0, finished=0;
@@ -46,7 +56,7 @@ class Controller {
   // Freeze this attempt's results/mask. Late results cannot change a scheduled reveal.
   bool reveal(uint64_t now) {
     if (state!=State::Running) return false;
-    if (now-since>kAttemptUs) { fail("Attempt timeout / DNF"); return false; }
+    if (expired(now)) { fail("Attempt timeout / DNF"); return false; }
     revealAt=now+kRevealLeadUs; state=State::Revealing;
     reason="Results held - revealing shortly"; return true;
   }
@@ -107,17 +117,18 @@ class Controller {
   bool armable(uint64_t now,bool clear) const {
     return !active() && now>=kPeerUs && attempt!=UINT32_MAX && !readiness(now,clear,false);
   }
-  bool arm(uint64_t now,bool clear) {
+  bool arm(uint64_t now,bool clear,bool freeRide=false) {
+    if (freeRide && (lanes!=1 || mode!=Mode::Flying)) return false;
     if (active()) return false;
     if (now<kPeerUs) { reason="Discovering sensors"; return false; }
     if (const char* why=readiness(now,clear,false)) { reason=why; return false; }
     if (attempt==UINT32_MAX) { fail("Attempt exhausted - reboot"); return false; }
-    ++attempt; started=finished=0; memset(results,0,sizeof(results)); since=now; goAt=startAt=revealAt=0;
+    anonymous=freeRide; ++attempt; started=finished=0; memset(results,0,sizeof(results)); since=now; goAt=startAt=revealAt=0;
     state=State::Preparing; reason="Preparing sensors"; return true;
   }
   bool observe(const uint8_t* mac,const Packet& p,uint64_t now) {
     if (p.system!=system_) return false;
-    if (active() && state!=State::Revealing && now>=since && now-since>kAttemptUs) { fail("Attempt timeout / DNF"); return false; }
+    if (active() && state!=State::Revealing && now>=since && expired(now)) { fail("Attempt timeout / DNF"); return false; }
     if (p.kind==Kind::Status) {
       Peer* slot=nullptr;
       for (auto& x:peers_) if (x.used && memcmp(x.mac,mac,6)==0) { slot=&x; break; }
@@ -164,7 +175,7 @@ class Controller {
       if (now>=revealAt) { close(Ending::Revealed); state=State::Complete; reason="Revealed - prototype times"; }
       return;
     }
-    if (now-since>kAttemptUs) { fail("Attempt timeout / DNF"); return; }
+    if (expired(now)) { fail("Attempt timeout / DNF"); return; }
     // Use the current loop time, not a queued packet timestamp, for the lead-in.
     if (state==State::Running && finished==mask()) { reveal(now); return; }
     if (state==State::Countdown) {

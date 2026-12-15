@@ -117,7 +117,7 @@ void beamAndReveal() {
   { Fixture x; x.warm(); x.f.edge(true,x.t+offset); x.c.kind=Kind::Arm; x.c.attempt=1;
     x.f.receive(controlMac,x.c,x.t+offset); assert(x.f.state()==FinishState::Invalid); }
 }
-void endToEnd() {
+void endToEnd(bool freeRide=false) {
   Controller controller(42,99); FinishSensor finish(42,9); LaneDisplay display(42,1);
   uint64_t t=10000000; finish.edge(false,t+offset);
   auto wire=[](const Packet& p) { uint8_t bytes[kPacketSize]; encode(p,bytes); Packet out; assert(decode(bytes,sizeof(bytes),out)); return out; };
@@ -128,6 +128,8 @@ void endToEnd() {
     if (controller.state==State::Running) p.flags|=jns::Running;
     if (controller.state==State::Complete || controller.state==State::Revealing) p.flags|=jns::Complete;
     if (kind==Kind::Status) p.value=t;
+    if (freeRide && kind==Kind::Arm) p.value=freeArm;
+    if (freeRide && kind==Kind::Status && controller.state==State::Armed) p.flags|=jns::Cued;
     return p;
   };
   auto heartbeat=[&]() {
@@ -136,9 +138,14 @@ void endToEnd() {
     controller.observe(finishMac,status,t); display.receive(finishMac,status,t+offset);
   };
   for (int i=0;i<20;++i,t+=500000) heartbeat();
-  assert(controller.arm(t,true)); auto arm=wire(controllerPacket(Kind::Arm));
+  assert(controller.arm(t,true,freeRide)); auto arm=wire(controllerPacket(Kind::Arm));
   finish.receive(controlMac,arm,t+offset); display.receive(controlMac,arm,t+offset);
   heartbeat(); controller.tick(t,true); assert(controller.state==State::Armed);
+  if (freeRide) for (int i=0;i<120;++i) {
+    t+=500000; heartbeat(); controller.tick(t,true); display.tick(t+offset);
+    assert(controller.state==State::Armed && finish.state()==FinishState::Armed);
+    assert(display.state()==DisplayState::Pending);
+  }
   t+=100000; assert(controller.localStart(t)); auto start=controllerPacket(Kind::Start); start.value=t;
   finish.receive(controlMac,wire(start),t+offset);
   const uint64_t finishAt=t+1750000;
@@ -197,6 +204,7 @@ void statusLights() {
   FinishSensor f(1,2,1); assert(!f.faulted()); f.hardwareFault(); assert(f.faulted());
 }
 int main() {
+  endToEnd(true);
   statusLights();
   retiredHeartbeat();
   flyingAndLateStart(); wheelPassage(); standingAndStrays(); invalidationAndRecovery(); filtersAndReboots();

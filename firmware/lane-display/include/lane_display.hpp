@@ -78,6 +78,10 @@ class LaneDisplay {
       }
       if (p.mode!=mode_ || p.mask!=mask_) { invalidate(); return; }
       if (terminal_ || state_!=DisplayState::Pending) return;
+      // An armed one-lane Flying heartbeat keeps a waiting lane alive.
+      // Running, stale or missing heartbeats cannot extend the wait.
+      if (p.kind==Kind::Status && mode_==Mode::Flying && mask_==1 &&
+          (p.flags&(Armed|Running|Complete|Cued))==(Armed|Cued)) adoptedAt_=at;
       if (p.kind==Kind::Reveal) {
         if (scheduled_) {
           if (p.value!=revealRemote_ || p.finishedMask!=finished_ || p.distance!=distance_) invalidate();

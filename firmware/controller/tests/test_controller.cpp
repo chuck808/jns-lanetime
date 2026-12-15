@@ -421,7 +421,35 @@ void phoneCommands() {
   auto p=status(); c.observe(finishMac,p,t);
   assert(!strcmp(c.finishStatus(t),"Ready")); assert(!strcmp(c.finishStatus(t+kPeerUs+1),"No status"));
 }
+void clubTests() {
+  Beam b; Optics config; config.us=3000; b.configure(config,false,t);
+  assert(!b.clear(t+19999) && b.clear(t+20000));
+  b.edge(true,t+25000); b.edge(false,t+27999);
+  uint64_t at=0; assert(!b.take(at));
+  b.edge(true,t+30000); b.edge(false,t+33000);
+  assert(b.take(at) && at==t+30000 && b.stats.good==1 && b.stats.bad==1);
+  assert(b.stats.shortest==2999 && b.stats.last==3000);
+  config.on=false; b.configure(config,false,t+40000); assert(!b.clear(t+90000));
+  Maintenance m,n; m.session=99; m.boot=7; m.stats.raw=12345; m.seq=5;
+  m.config=config; m.command=2;
+  uint8_t bytes[kPacketSize]; m.write(bytes,42); Packet p;
+  assert(!decode(bytes,sizeof(bytes),p) && !n.read(bytes,41));
+  assert(n.read(bytes,42) && !n.config.on && n.stats.raw==12345 && n.seq==5 && n.config.us==3000);
+  bytes[25]=0; assert(!n.read(bytes,42));
+  Controller c(42,99); auto f=status(); c.observe(finishMac,f,t);
+  assert(c.arm(t,true,true)); f.attempt=c.attempt; f.flags=jns::Ready|jns::Armed;
+  c.observe(finishMac,f,t+1); c.tick(t+2,true);
+  assert(!c.expired(t+60000000)); assert(c.localStart(t+60000001));
+  assert(!c.expired(t+60000002) && c.expired(t+90000002));
+  PhoneState s; PhoneRequest r; s.metres=r.metres=10;
+  r.received=t; r.action=PhoneAction::Setup; s.editable=true;
+  assert(r.applies(s,t)); s.revision++; assert(!r.applies(s,t));
+  r.revision++; r.action=PhoneAction::Tune; r.operation=2; r.target=1;
+  assert(!r.applies(s,t)); s.linked=true; assert(r.applies(s,t));
+  s.editable=false; assert(!r.applies(s,t));
+}
 int main() {
+  clubTests();
   phoneCommands(); phoneJoin();
   retirementProtocol();
   protocol(); flying(); standing(); faults(); multilane(); optics();
