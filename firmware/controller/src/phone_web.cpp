@@ -91,19 +91,6 @@ static esp_err_t command(httpd_req_t* req) {
 static esp_err_t portal(httpd_req_t* req,httpd_err_code_t) {
   httpd_resp_set_status(req,"302 Found");
   httpd_resp_set_hdr(req,"Location","http://192.168.4.1/");
-  auto append=[&](const Maintenance& m) {
-    const size_t used=strlen(out);
-    snprintf(out+used,sizeof(out)-used,"\n%u,%u,%u,%u,%lu,%lu,%lu,%lu,%lu",
-      m.config.pwm,m.config.us,m.config.on,m.clear,(unsigned long)m.stats.raw,
-      (unsigned long)m.stats.good,(unsigned long)m.stats.bad,(unsigned long)m.stats.last,
-      (unsigned long)m.stats.shortest);
-  };
-  append(s.st); append(s.fn);
-  const size_t used=strlen(out);
-  snprintf(out+used,sizeof(out)-used,"\n%lu,%d,%d,%d,%d,%d,%lu,%lu,%lu,%lu,%lu,%lu\n%s",
-    (unsigned long)s.revision,s.freeRide,s.cycling,s.editable,s.linked,s.waiting,
-    (unsigned long)s.hold,(unsigned long)s.remaining,(unsigned long)s.starts,
-    (unsigned long)s.finishes,(unsigned long)s.faults,(unsigned long)s.timeouts,s.feedback);
   httpd_resp_set_hdr(req,"Cache-Control","no-store");
   return httpd_resp_send(req,nullptr,0);
 }
