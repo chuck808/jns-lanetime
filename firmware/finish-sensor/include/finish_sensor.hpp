@@ -17,6 +17,11 @@ class FinishSensor {
   }
   FinishState state() const { return state_; }
   uint64_t elapsed() const { return elapsed_; }
+  Beam& optics() { return beam_; }
+  bool canTune(const uint8_t* mac,const Maintenance& m) const {
+    return bound_ && online_ && !locked_ && !adopted() && lane_==1 &&
+      !memcmp(controller_,mac,6) && m.session==session_ && m.boot==boot_;
+  }
   bool clear(uint64_t now) const { return beam_.clear(now); }
   bool ready(uint64_t now) const { return !locked_ && online_ && clock_.ready(now) && clear(now) && startReady(now); }
   // Latched fault: only a restart recovers.
@@ -34,7 +39,7 @@ class FinishSensor {
     }
     if (!adopted()) return;
     if (!clock_.ready(now) || (lane_>1 && !startFresh(now))) { invalidate(); return; }
-    if (!sealed_ && state_!=FinishState::Complete && now-armLocal_>30000000) { invalidate(); return; }
+    if (!sealed_ && state_!=FinishState::Complete && (anonymous_ ? (haveStart_ && now>=receivedStart_ && now-receivedStart_>30000000) : now-armLocal_>30000000)) { invalidate(); return; }
     if (sealed_ || !haveStart_ || state_==FinishState::Complete) return;
     uint64_t remoteNow=0; clock_.toRemote(now,remoteNow);
     if (mode_==Mode::Standing && remoteNow<startRemote_) return;
@@ -102,6 +107,7 @@ class FinishSensor {
       // Consume this attempt even if not ready; duplicates cannot reopen a rejected arm.
       attempt_=p.attempt; mode_=p.mode; mask_=p.mask; resetAttempt();
       if (!(mask_&laneBit()) || !ready(at)) { invalidate(); return; }
+      anonymous_=p.value==freeArm && lane_==1 && mask_==1 && mode_==Mode::Flying;
       armLocal_=at; clock_.toRemote(at,armRemote_); state_=FinishState::Armed; return;
     }
     if (p.attempt!=attempt_ || p.mode!=mode_ || p.mask!=mask_ || !adopted()) return;
@@ -172,11 +178,11 @@ class FinishSensor {
     if (haveStart_ || sealed_ || state_==FinishState::Complete) return;
     uint64_t remoteNow=0;
     if (!clock_.ready(at) || !clock_.toRemote(at,remoteNow) || p.value<armRemote_ ||
-        !p.value || at-armLocal_>30000000) { invalidate(); return; }
+        !p.value || (!anonymous_ && at-armLocal_>30000000)) { invalidate(); return; }
     if (mode_==Mode::Standing && (p.value<=remoteNow || p.value-remoteNow>5000000)) { invalidate(); return; }
     // Provisional 10 ms allowance for one-way timebase bias, not an accuracy claim.
     if (mode_==Mode::Flying && p.value>remoteNow && p.value-remoteNow>10000) { invalidate(); return; }
-    haveStart_=true; startRemote_=p.value;
+    receivedStart_=at; haveStart_=true; startRemote_=p.value;
     state_=mode_==Mode::Standing?FinishState::Cued:FinishState::Running;
   }
   bool adopted() const { return state_==FinishState::Armed || state_==FinishState::Cued ||
@@ -202,6 +208,8 @@ class FinishSensor {
   Mode mode_=Mode::Flying;
   FinishState state_=FinishState::Idle;
   Timebase clock_;
+  bool anonymous_=false;
+  uint64_t receivedStart_=0;
   Beam beam_;
 };
 }
