@@ -457,7 +457,8 @@ void setup() {
   pinMode(rxPin,INPUT_PULLUP); // Disconnected receiver reads broken.
   radioQueue=xQueueCreate(24,sizeof(Received)); edgeQueue=xQueueCreate(32,sizeof(Edge));
   WiFi.setAutoReconnect(false);
-  WiFi.mode(WIFI_STA); WiFi.disconnect(); WiFi.setSleep(false);
+  // Explicit AP+station: phones join the hotspot, ESP-NOW uses the station interface.
+  WiFi.mode(JNS_BENCH?WIFI_STA:WIFI_AP_STA); WiFi.disconnect(); WiFi.setSleep(false);
   bootId=esp_random(); if (!bootId) bootId=1;
   sessionId=(uint64_t(esp_random())<<32)|esp_random(); if (!sessionId) sessionId=1;
   static Controller instance(JNS_SYSTEM_ID,sessionId); controller=&instance;
@@ -772,6 +773,8 @@ void loop() {
     if (now-lastClients>=500000) {
       lastClients=now;
       const uint8_t c=phone::clients();
+      static uint64_t lastWifiLog=0;
+      if (!controller->active() && now-lastWifiLog>=10000000) { lastWifiLog=now; phone::logState(); }
       // Swap between the join screen and the normal one as soon as allowed.
       if ((c==0)!=(phoneClients==0)) { dirty=true; lastPaint=0; }
       phoneClients=c;

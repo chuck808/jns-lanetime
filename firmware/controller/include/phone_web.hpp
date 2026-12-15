@@ -10,4 +10,6 @@ jns::PhoneRequest take();
 void service();
 // Phones currently joined to the hotspot.
 uint8_t clients();
+// One serial line: Wi-Fi mode, channel, phones joined, server state.
+void logState();
 }

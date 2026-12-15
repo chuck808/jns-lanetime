@@ -136,5 +136,7 @@ for(const k of ['apply','save'])$(k).onclick=()=>{
  if(!$('us').value||!$('us').reportValidity())return;
  send(5,+$('post').value,k==='save'?2:1,+$('pwm').value,+$('us').value,+$('tx').value,10)
 };
+// Phones suspend background pages: refresh as soon as the page is shown again.
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy)sync()});
 sync();
 </script></html>)HTML";

@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <esp_http_server.h>
 #include <DNSServer.h>
+#include <esp_wifi.h>
 #include "phone_web.hpp"
 #include "phone_page.hpp"
 
@@ -15,6 +16,57 @@ static PhoneRequest pending;
 // Phones then see a "sign in to network" portal and open the page by themselves.
 static DNSServer dns;
 static bool dnsRunning=false;
+constexpr uint8_t kMaxPhones=4;
+
+// Serial diagnostics for the hotspot. Arduino-ESP32 2.x (IDF 4.4) reports no reason code
+// when a phone leaves or fails the WPA2 handshake, so probe requests are logged as well:
+// they show whether a phone's own transmissions reach ST-1 at all, and how strongly.
+// The MagTag's USB serial buffer is only 64 bytes, so availableForWrite() cannot gate a
+// whole line: print only while a serial monitor holds the port open.
+static void logLine(const char* format,...) {
+  if (!Serial) return;
+  char line[120]; va_list args; va_start(args,format); vsnprintf(line,sizeof(line),format,args); va_end(args);
+  Serial.println(line);
+}
+static bool probeDue(const uint8_t* mac) {
+  static struct { uint8_t mac[6]; uint32_t at; } seen[8]={};
+  const uint32_t now=millis();
+  for (auto& s:seen) if (!memcmp(s.mac,mac,6)) {
+    if (now-s.at<5000) return false;
+    s.at=now; return true;
+  }
+  auto* oldest=&seen[0];
+  for (auto& s:seen) if (s.at<oldest->at) oldest=&s;
+  memcpy(oldest->mac,mac,6); oldest->at=now; return true;
+}
+static void wifiEvent(arduino_event_id_t event,arduino_event_info_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_AP_START: logLine("WIFI AP started"); break;
+    case ARDUINO_EVENT_WIFI_AP_STOP: logLine("WIFI AP stopped"); break;
+    case ARDUINO_EVENT_WIFI_AP_STACONNECTED: {
+      const uint8_t* m=info.wifi_ap_staconnected.mac;
+      logLine("WIFI joined %02x:%02x:%02x:%02x:%02x:%02x aid=%u (%u connected)",
+        m[0],m[1],m[2],m[3],m[4],m[5],info.wifi_ap_staconnected.aid,WiFi.softAPgetStationNum());
+      break;
+    }
+    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED: {
+      const uint8_t* m=info.wifi_ap_stadisconnected.mac;
+      logLine("WIFI left %02x:%02x:%02x:%02x:%02x:%02x aid=%u (no reason code in core 2.x)",
+        m[0],m[1],m[2],m[3],m[4],m[5],info.wifi_ap_stadisconnected.aid);
+      break;
+    }
+    case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED:
+      logLine("WIFI address %s given out",IPAddress(info.wifi_ap_staipassigned.ip.addr).toString().c_str());
+      break;
+    case ARDUINO_EVENT_WIFI_AP_PROBEREQRECVED: {
+      const uint8_t* m=info.wifi_ap_probereqrecved.mac;
+      if (probeDue(m)) logLine("WIFI probe from %02x:%02x:%02x:%02x:%02x:%02x rssi=%d dBm",
+        m[0],m[1],m[2],m[3],m[4],m[5],info.wifi_ap_probereqrecved.rssi);
+      break;
+    }
+    default: break;
+  }
+}
 
 void publish(const PhoneState& state) {
   portENTER_CRITICAL(&lock); current=state; portEXIT_CRITICAL(&lock);
@@ -96,6 +148,12 @@ static esp_err_t portal(httpd_req_t* req,httpd_err_code_t) {
 }
 void service() { if (dnsRunning) dns.processNextRequest(); }
 uint8_t clients() { return WiFi.softAPgetStationNum(); }
+void logState() {
+  wifi_mode_t mode=WIFI_MODE_NULL; esp_wifi_get_mode(&mode);
+  uint8_t primary=0; wifi_second_chan_t second; esp_wifi_get_channel(&primary,&second);
+  logLine("WIFI mode=%d channel=%u phones=%u ap=%s",int(mode),primary,WiFi.softAPgetStationNum(),
+    server?"up":"down");
+}
 void stop() {
   if (dnsRunning) { dns.stop(); dnsRunning=false; }
   if (server) { httpd_stop(server); server=nullptr; }
@@ -104,10 +162,21 @@ void stop() {
 }
 bool start(const char* name,const char* password) {
   WiFi.persistent(false);  // Never store the hotspot key in the Wi-Fi flash area.
-  if (!WiFi.softAP(name,password,JNS_RADIO_CHANNEL,0,2)) return false;
+  static bool hooked=false;
+  if (!hooked) {
+    WiFi.onEvent(wifiEvent); hooked=true;
+    esp_wifi_set_event_mask(WIFI_EVENT_MASK_NONE);  // Also report probe requests.
+  }
+  WiFi.mode(WIFI_AP_STA);  // ESP-NOW runs on the station interface, phones join the AP.
+  if (!WiFi.softAP(name,password,JNS_RADIO_CHANNEL,0,kMaxPhones)) {
+    logLine("WIFI hotspot %s failed to start",name); return false;
+  }
+  logLine("WIFI hotspot %s on channel %u, up to %u phones, AP MAC %s",name,JNS_RADIO_CHANNEL,
+    kMaxPhones,WiFi.softAPmacAddress().c_str());
   httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
   cfg.lru_purge_enable=true;
   cfg.task_priority=1;
+  cfg.stack_size=8192;  // /status formats an 800-byte reply with many fields on this stack.
   if (httpd_start(&server,&cfg)!=ESP_OK) {server=nullptr;WiFi.softAPdisconnect(true);return false;}
   const httpd_uri_t routes[]={{"/",HTTP_GET,page,nullptr},{"/status",HTTP_GET,status,nullptr},
     {"/control",HTTP_POST,command,nullptr}};

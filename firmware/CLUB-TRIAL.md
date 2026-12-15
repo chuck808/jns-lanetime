@@ -14,6 +14,10 @@ pio run -d firmware/lane-display -e c6_lane1 -t upload
 
 Do not use the bench or sync-only images. Keep your existing regulated power arrangement and verify the receiver has 3.3 V logic. Retain the current board pin maps (MagTag D10 and GPIO18, Beetle C6 GPIO6 and GPIO7, TX then RX). The M5Stamp pin numbers do not carry over. Check the actual Seeed module cable pin order. Never feed the receiver from a 5 V socket.
 
+## Power ST-1 properly
+
+Run the MagTag from its battery or a USB wall charger. A computer's USB port, or a poor cable, can starve its Wi-Fi radio: the hotspot still shows up, but phones fail with "Unable to join the network". Use the computer only for flashing.
+
 ## Set up and check the optics
 
 1. Join the MagTag hotspot using its QR code. If the page closes, stay connected and visit http://192.168.4.1 in a browser. No club router or SPLIT credentials are needed. Keep access to the network key with the coach.
