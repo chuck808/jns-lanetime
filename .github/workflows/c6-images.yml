@@ -25,6 +25,7 @@ jobs:
           - { dir: finish-sensor, env: c6_fn3 }
           - { dir: finish-sensor, env: c6_fn4 }
           - { dir: finish-sensor, env: c6_fn1_sync }
+          - { dir: finish-sensor, env: beetle_fn1 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

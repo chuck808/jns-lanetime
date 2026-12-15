@@ -95,7 +95,7 @@ void tune(const Maintenance& m,const uint8_t* mac) {
   report.failed=false;
   Beam& beam=sensor->optics();
   if (m.command==3) beam.stats=Readings();
-  else if (!writePower(m.config)) { sensor->hardwareFault(); report.failed=true; }
+  else if (!writePower(m.config)) { sensor->hardwareFault("IR power change failed"); report.failed=true; }
   else {
     beam.configure(m.config,digitalRead(JNS_IR_RX)!=LOW,nowUs());
     if (m.command==2 && calibration.putUInt("optics",m.config.settings())!=4) report.failed=true;
@@ -105,9 +105,13 @@ void tune(const Maintenance& m,const uint8_t* mac) {
 // 38 kHz, variable duty IR carrier on the LEDC hardware. False if the frequency is not met.
 bool startCarrier() {
 #if ESP_ARDUINO_VERSION_MAJOR>=3
-  if (!ledcAttach(JNS_IR_TX,38000,8)) return false;
+  // Core 3.x reports 0 Hz while the duty reads 0, and a new duty only latches at the next
+  // period (26 us): run the carrier at a non-zero duty for 1 ms before checking it.
+  if (!ledcAttach(JNS_IR_TX,38000,8) || !ledcWrite(JNS_IR_TX,sensor->optics().config.pwm)) return false;
+  delay(1);
   const uint32_t hz=ledcReadFreq(JNS_IR_TX);
-  if (hz<37500 || hz>38500) return false;
+  Serial.printf("IR carrier %lu Hz\n",(unsigned long)hz);
+  if (hz<37500 || hz>38500) { ledcWrite(JNS_IR_TX,0); return false; }
   return writePower(sensor->optics().config);
 #else
   const double hz=ledcSetup(0,38000,8);
@@ -160,15 +164,15 @@ void setup() {
     if (calibration.begin("jns-fn1",false)) sensor->optics().config.restore(calibration.getUInt("optics",0));
   } else sensor->optics().config.pwm=128;
   inbox=xQueueCreate(48,sizeof(Input));
-  if (!inbox) { sensor->hardwareFault(); return; }
+  if (!inbox) { sensor->hardwareFault("no memory for the event queue"); return; }
   WiFi.setAutoReconnect(false); WiFi.mode(WIFI_STA); WiFi.disconnect(); WiFi.setSleep(false);
   esp_now_peer_info_t peer{}; memcpy(peer.peer_addr,broadcastMac,6);
   peer.channel=JNS_RADIO_CHANNEL; peer.ifidx=WIFI_IF_STA; peer.encrypt=false;
   radioReady=esp_wifi_set_channel(JNS_RADIO_CHANNEL,WIFI_SECOND_CHAN_NONE)==ESP_OK &&
       esp_now_init()==ESP_OK && esp_now_register_recv_cb(received)==ESP_OK &&
       esp_now_register_send_cb(sent)==ESP_OK && esp_now_add_peer(&peer)==ESP_OK;
-  if (!radioReady) sensor->hardwareFault();
-  if (!JNS_SYNC_BENCH && radioReady && !startCarrier()) sensor->hardwareFault();
+  if (!radioReady) sensor->hardwareFault("ESP-NOW radio did not start");
+  if (!JNS_SYNC_BENCH && radioReady && !startCarrier()) sensor->hardwareFault("38 kHz IR carrier did not start");
   rawBroken=digitalRead(JNS_IR_RX)!=LOW;
   sensor->edge(rawBroken,nowUs());
   attachInterrupt(digitalPinToInterrupt(JNS_IR_RX),beamEdge,CHANGE);
@@ -176,11 +180,11 @@ void setup() {
 }
 void loop() {
   portENTER_CRITICAL(&radioLock); const bool overflow=lost; lost=false; portEXIT_CRITICAL(&radioLock);
-  if (overflow && inbox) { xQueueReset(inbox); sensor->overflow(); }
+  if (overflow && inbox) { xQueueReset(inbox); sensor->overflow("event queue overflowed (beam input flooded?)"); }
   Input input;
   while (inbox && xQueueReceive(inbox,&input,0)==pdTRUE) {
     if (input.edge) {
-      if (nowUs()-input.at>100000) sensor->overflow();
+      if (nowUs()-input.at>100000) sensor->overflow("beam edge handled late");
       else {
         sensor->edge(input.broken,input.at);
         rawBroken=input.broken;
@@ -194,12 +198,16 @@ void loop() {
       }
       Packet p;
       if (decode(input.bytes,sizeof(input.bytes),p) && p.system==JNS_SYSTEM_ID) {
-        if (nowUs()-input.at>100000) sensor->overflow();
+        if (nowUs()-input.at>100000) sensor->overflow("radio packet handled late");
         else sensor->receive(input.mac,p,input.at);
       }
     }
   }
   const uint64_t now=nowUs(); sensor->tick(now);
+  static uint64_t lastWhy=0;
+  if (sensor->faulted() && now-lastWhy>=2000000 && Serial.availableForWrite()>80) {
+    lastWhy=now; Serial.printf("FN-%u FAULT: %s\n",unsigned(JNS_LANE),sensor->faultReason());
+  }
   digitalWrite(JNS_ALIGN_LED,sensor->clear(now)?HIGH:LOW); // Beam clear only, not optical margin.
   showLight(statusLight(sensor->faulted(),sensor->state(),rawBroken,sensor->clear(now),
     watch.unsteady(now),sensor->ready(now),now));
