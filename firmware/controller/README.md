@@ -31,7 +31,7 @@ The MagTag's three-pin STEMMA power outputs default to **5 V**. Disconnect power
 
 Firmware cannot verify the supply jumper or LED current.
 
-The carrier is nominal 38 kHz at 50% duty using hardware LEDC PWM. The TSSP77038 input is active LOW for detected return; an internal pull-up makes a disconnected input read broken. Provisional qualification is 20 ms clear before arming and 200 microseconds broken before START. The first rising-edge timestamp is retained, even for breaks ending between loop iterations. These thresholds and sensing latency need measurement. No signal-strength estimate is inferred from the binary receiver.
+The carrier is nominal 38 kHz using hardware LEDC PWM. Its duty is the IR power setting: default PWM 8 of 256 (about 3%), adjustable from 1 to 128 in the phone's IR tab and kept after Apply and save. The TSSP77038 input is active LOW for detected return; an internal pull-up makes a disconnected input read broken. Provisional qualification is 20 ms clear before arming and 200 microseconds broken before START (the default; the phone's IR tab sets 100–5000 microseconds). The first rising-edge timestamp is retained, even for breaks ending between loop iterations. These thresholds and sensing latency need measurement. No signal-strength estimate is inferred from the binary receiver.
 
 ## Build and flash
 

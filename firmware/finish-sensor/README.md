@@ -36,7 +36,7 @@ Both DFRobot C6 boards use the same GPIO numbers; find them by the GPIO labels o
 
 | Function | GPIO | Notes |
 | --- | --- | --- |
-| IR emitter signal (In) | GPIO 6 | 38 kHz, 50% duty, hardware LEDC. Signal only |
+| IR emitter signal (In) | GPIO 6 | 38 kHz, hardware LEDC. Duty is the IR power setting: FN-1 defaults to PWM 8 of 256 (about 3%) and is set from the phone; FN-2 to FN-4 and sync builds use 128 (50%). Signal only |
 | IR emitter V+ | 5 V rail from the boost module | **Not** the board's 3V3: the emitter draws about 400 mA when pulsing at 5 V |
 | Receiver signal | GPIO 7 | Active LOW while the beam return is detected; pull-up makes disconnection read broken |
 | Receiver power | 3V3 | Must be 3.3 V, so its output never exceeds the C6's input limit |
@@ -72,7 +72,7 @@ The TSSP receiver only reports beam or no beam, so the light cannot show signal 
 
 | Function | Reference C3 GPIO | Notes |
 | --- | --- | --- |
-| IR modulation output | 4 | 38 kHz, 50% duty, hardware LEDC; driver input only |
+| IR modulation output | 4 | 38 kHz, hardware LEDC, duty as for the C6 builds; driver input only |
 | Receiver input | 5 | Active LOW while beam return is detected; pull-up makes disconnection read broken |
 | Beam-clear indicator | 3 | External LED with suitable series resistor; HIGH means qualified clear |
 | Ground | GND | Common reference for optics, controller and bench signal source |
